@@ -46,7 +46,7 @@ defmodule AshBulkDurable.Core.Changes.ReopenWithCorrections do
 
     corrected = %{
       target: argument(changeset, :target, row.target),
-      input: changeset |> argument(:input, row.input) |> Runner.stored_input(),
+      input: argument(changeset, :input, row.input),
       metadata: argument(changeset, :metadata, row.metadata),
       error: Ash.Changeset.get_argument(changeset, :error)
     }
