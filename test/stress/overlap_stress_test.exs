@@ -46,7 +46,8 @@ defmodule AshBulkDurable.OverlapStressTest do
   in isolation and alone, and more than `:max_stalled_starts` plus
   `:max_row_attempts` plus `:max_setup_failures` times otherwise. The
   summary counts those as excused. A poller's shutdown is no crash, so it excuses
-  nothing.
+  nothing. A run that stops because the driver held its bulk action's lock
+  counts as one the driver killed: the engine can't tell the two apart.
 
   The first bulk action of every iteration is always one a run can be held
   in until its retry, and holding one goes before any other chaos, so every
@@ -107,7 +108,11 @@ defmodule AshBulkDurable.OverlapStressTest do
 
   @terminal [:completed, :completed_with_errors, :failed, :cancelled]
 
+  # The locks the driver's helpers hold, or are taking: `{bulk_action_id, pid}`.
+  @holds :overlap_stress_holds
+
   setup do
+    :ets.new(@holds, [:bag, :named_table, :public])
     restart_repo!(pool: DBConnection.ConnectionPool)
 
     # Registered first, so it runs last, and on its own: a setup or cleanup
@@ -193,7 +198,7 @@ defmodule AshBulkDurable.OverlapStressTest do
     :rand.seed(:exsss, {seed, seed, seed})
     tag = "stress#{seed}x#{System.unique_integer([:positive])}"
     Repo.query!("TRUNCATE stress_applied, stress_verdicts")
-    handler = attach_verdict_recorder()
+    handler = attach_recorder()
 
     try do
       capture_log(fn -> send(self(), {:report, run_iteration(tag, size, timeout)}) end)
@@ -201,7 +206,7 @@ defmodule AshBulkDurable.OverlapStressTest do
 
       # A handler that raises is detached, and would record no more verdicts.
       attached? = Enum.any?(:telemetry.list_handlers([]), &(&1.id == handler))
-      check(report, attached?, "the verdict recorder stayed attached", nil, "")
+      check(report, attached?, "the recorder stayed attached", nil, "")
     after
       :telemetry.detach(handler)
       cleanup(tag)
@@ -445,6 +450,7 @@ defmodule AshBulkDurable.OverlapStressTest do
     receive do
       {:helper_done, _kind} -> handle_messages(%{state | helpers: state.helpers - 1})
       {:poller_up, name} -> handle_messages(put_in(state.pollers[name], :up))
+      {:stopped_by_hold, stop} -> state |> stopped_by_hold(stop) |> handle_messages()
     after
       0 -> state
     end
@@ -456,6 +462,7 @@ defmodule AshBulkDurable.OverlapStressTest do
     receive do
       {:helper_done, _kind} -> await_helpers(%{state | helpers: state.helpers - 1})
       {:poller_up, name} -> await_helpers(put_in(state.pollers[name], :up))
+      {:stopped_by_hold, stop} -> state |> stopped_by_hold(stop) |> await_helpers()
     after
       30_000 -> violation(state, "a chaos helper never finished", nil, "")
     end
@@ -660,7 +667,8 @@ defmodule AshBulkDurable.OverlapStressTest do
   end
 
   # Holds a random unfinished bulk action's lock from a connection of its
-  # own for a moment, if no one else holds it.
+  # own for a moment, if no one else holds it. A run that finds it held at
+  # its next locked transaction stops there, which `record_query/4` tells.
   defp hold_lock(state) do
     open = for {id, %{settled?: false}} <- state.bulk_actions, do: id
 
@@ -678,14 +686,22 @@ defmodule AshBulkDurable.OverlapStressTest do
     end
   end
 
+  # Told before it takes the lock, so no run finds it held and untold.
   defp hold(id, pause) do
-    Repo.transaction(fn ->
-      Repo.query!("SELECT 1 FROM bulk_actions WHERE id = $1 FOR NO KEY UPDATE SKIP LOCKED", [
-        Ecto.UUID.dump!(id)
-      ])
+    hold = {id, self()}
+    :ets.insert(@holds, hold)
 
+    Repo.transaction(fn ->
+      %{num_rows: locked} =
+        Repo.query!("SELECT 1 FROM bulk_actions WHERE id = $1 FOR NO KEY UPDATE SKIP LOCKED", [
+          Ecto.UUID.dump!(id)
+        ])
+
+      if locked == 0, do: :ets.delete_object(@holds, hold)
       Process.sleep(pause)
     end)
+
+    :ets.delete_object(@holds, hold)
   end
 
   defp helper(state, kind, fun) do
@@ -715,17 +731,22 @@ defmodule AshBulkDurable.OverlapStressTest do
   # by the driver's chaos.
   defp disrupted(state, id, kind) do
     record = reload(id)
-    increment = &Map.update(&1, &2, 1, fn n -> n + 1 end)
-    state = update_in(state.bulk_actions[id].disruptions, &increment.(&1, record.pass))
+    disrupted(state, id, record.pass, if(kind == :crash, do: record.isolating_row_id))
+  end
 
-    if kind == :crash and record.isolating_row_id,
-      do:
-        update_in(
-          state.bulk_actions[id].row_disruptions,
-          &increment.(&1, record.isolating_row_id)
-        ),
+  defp disrupted(state, id, pass, row_id) do
+    increment = &Map.update(&1, &2, 1, fn n -> n + 1 end)
+    state = update_in(state.bulk_actions[id].disruptions, &increment.(&1, pass))
+
+    if row_id,
+      do: update_in(state.bulk_actions[id].row_disruptions, &increment.(&1, row_id)),
       else: state
   end
+
+  # The next start can't tell a run the driver's hold stopped from one that
+  # died: the start counts as stalled, and a row it ran alone keeps its bump.
+  defp stopped_by_hold(state, {id, pass, row_id}),
+    do: state |> count_chaos(:stopped_by_hold) |> disrupted(id, pass, row_id)
 
   # ── Observing verdicts, retrying and abandoning ─────────────────────────
 
@@ -739,7 +760,10 @@ defmodule AshBulkDurable.OverlapStressTest do
     |> Enum.reduce(state, &settle/2)
   end
 
+  # The runs stopped in this pass were told before its verdict, but the driver
+  # may not have read that yet.
   defp settle(record, state) do
+    state = handle_messages(state)
     ba = state.bulk_actions[record.id]
 
     state =
@@ -1206,30 +1230,30 @@ defmodule AshBulkDurable.OverlapStressTest do
     end
   end
 
-  # ── Recording verdicts ──────────────────────────────────────────────────
+  # ── Recording verdicts and stopped runs ─────────────────────────────────
 
   # Every UPDATE that sets a bulk action's `finished_at` records the bulk
   # actions it finished in its own transaction, so one that rolls back leaves
   # no record. A retry's UPDATE sets it to NULL, and records none.
-  defp attach_verdict_recorder do
+  defp attach_recorder do
     handler = "overlap-stress-#{System.unique_integer([:positive])}"
 
     :telemetry.attach(
       handler,
       [:ash_bulk_durable, :test, :repo, :query],
-      &__MODULE__.record_verdict/4,
-      nil
+      &__MODULE__.record_query/4,
+      self()
     )
 
     handler
   end
 
   @doc false
-  def record_verdict(
+  def record_query(
         _event,
         _measurements,
         %{source: "bulk_actions", query: "UPDATE" <> _ = query},
-        _config
+        _driver
       ) do
     if query =~ ~s("finished_at" = ) do
       if Repo.in_transaction?() do
@@ -1244,7 +1268,31 @@ defmodule AshBulkDurable.OverlapStressTest do
     end
   end
 
-  def record_verdict(_event, _measurements, _metadata, _config), do: :ok
+  # A run past its start (it has a ticker) that asked for the lock while the
+  # driver held it stops, telling no one. One whose pass a retry ended, or
+  # whose bulk action another run finished, misses it too, and stops for that:
+  # only one the bulk action still matches counts. It reads the row it ran
+  # alone here, before another start can change it.
+  def record_query(
+        _event,
+        _measurements,
+        %{
+          source: "bulk_actions",
+          query: query,
+          params: [id, statuses, pass],
+          result: {:ok, %{num_rows: 0}}
+        },
+        driver
+      ) do
+    with true <- query =~ "SKIP LOCKED" and Process.get({Worker, :ticker}) != nil,
+         {:ok, id} <- Ecto.UUID.cast(id),
+         true <- :ets.member(@holds, id),
+         %{pass: ^pass} = record <- reload(id),
+         true <- to_string(record.status) in statuses,
+         do: send(driver, {:stopped_by_hold, {id, pass, record.isolating_row_id}})
+  end
+
+  def record_query(_event, _measurements, _metadata, _driver), do: :ok
 
   # ── Helpers ─────────────────────────────────────────────────────────────
 
