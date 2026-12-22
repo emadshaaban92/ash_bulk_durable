@@ -55,10 +55,11 @@ defmodule AshBulkDurable.Core.Retry do
     * `:scope` (required) — must be the bulk action's owner.
     * `:input` — replaces the shared input; a row with its own keeps it.
     * `:rows` — `%{row_id => correction}`, a correction being any of
-      `:input` (the row's own), `:lookup` (the keys of its target to change,
-      for a row found by an identity), `:tenant` (a value or a lookup, the
-      tenant it acts in instead), `:metadata`, and `:error`, a refusal that
-      keeps the row failed.
+      `:input` (the row's own, which replaces the shared one for good, even
+      when empty), `:lookup` (the keys of its target to change, for a row
+      found by an identity), `:tenant` (a value or a lookup, the tenant it
+      acts in instead), `:metadata`, and `:error`, a refusal that keeps the
+      row failed.
     * `:staged_files` — `%{name => storage_key}`, files staged again for
       the resolvers, as `AshBulkDurable.Core.create/4` takes them, in place
       of every file the bulk action held. For one whose files the daily

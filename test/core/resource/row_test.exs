@@ -8,7 +8,7 @@ defmodule AshBulkDurable.Core.Resource.RowTest do
 
   require Ash.Query
 
-  alias AshBulkDurable.Core.Worker
+  alias AshBulkDurable.Core.{Runner, Worker}
   alias AshBulkDurable.Test.{BulkAction, Row}
 
   defp create_bulk_action!(rows, shared_input \\ nil) do
@@ -474,6 +474,15 @@ defmodule AshBulkDurable.Core.Resource.RowTest do
       assert reopened.input == nil
       assert reopened.status == :pending
       assert reopened.resolved_data["photo"] == %{"key" => "x"}
+    end
+
+    test "cleared of every input, it runs with none, not with the shared one", %{row: row} do
+      cleared =
+        Ash.update!(row, %{input: %{}}, action: :reopen_with_corrections, authorize?: false)
+
+      assert Runner.input(cleared, %{name: "Alpha"}) == %{}
+      assert cleared.status == :resolved
+      assert cleared.resolved_data == %{}
     end
 
     test "its own input keeps what a reference unchanged from the shared one resolved to",
