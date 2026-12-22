@@ -215,8 +215,15 @@ defmodule AshBulkDurable.Core.Worker do
     `isolating_row_id`, if that row is still to run. A row's run alone
     clears `isolating_row_id` in the transaction that records how it went
     (phase 1's resolve, phase 2's run alone or its failure), so a bump given
-    back once is never given back again. Every give-back is an atomic
-    `attempts - 1` that stops at 0.
+    back once is not given back again, with one exception. Phase 1's resolve
+    never waits for the lock: while another transaction holds it (an
+    overlapping run's, or a stamp of the run's own ticker), the row gets its
+    bump back but stays named, and a shutdown before the next start gives
+    back another bump, if the row has one: that of an earlier run that did
+    die on it. A row that stops its runs may then run alone once more than
+    `:max_row_attempts` allows. That takes an earlier crash, the lock held
+    at that instant and a shutdown together, and is accepted. Every
+    give-back is an atomic `attempts - 1` that stops at 0.
   - **Setup failures.** A run that raises before its first row moves none,
     so a per-row one would be restarted forever, its stalled starts only
     isolating rows it never reaches. Each such exception is counted in

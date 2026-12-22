@@ -53,7 +53,8 @@ defmodule AshBulkDurable.Core.Changes.ResolveRow do
   #
   # The give-back is `attempts - 1` on the committed count, never below 0,
   # and the same transaction stops naming the row as the one being isolated,
-  # so a later shutdown can't give the bump back again.
+  # so a later shutdown doesn't give the bump back again, unless another
+  # transaction holds the lock (below).
   defp give_back_attempt(%{data: %{attempts: attempts}} = changeset, settings)
        when attempts > 0 do
     changeset
@@ -66,9 +67,11 @@ defmodule AshBulkDurable.Core.Changes.ResolveRow do
 
   defp give_back_attempt(changeset, _settings), do: changeset
 
-  # The bulk action first, then the row (R1), and never waiting: under a
-  # lock another transaction holds, or once the bulk action has moved on to
-  # another row or pass, there is nothing of this run's to clear.
+  # The bulk action first, then the row (R1), and never waiting. Once the
+  # bulk action has moved on to another row or pass, there is nothing of this
+  # run's to clear. Under a lock another transaction holds, the row stays
+  # named until the next start, which is accepted (see "A shutdown is not a
+  # crash" in `AshBulkDurable.Core.Worker`).
   defp stop_isolating(%{data: row} = changeset, settings) do
     filter = Ash.Expr.expr(pass == ^settings.pass and isolating_row_id == ^row.id)
 

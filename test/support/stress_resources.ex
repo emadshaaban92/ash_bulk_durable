@@ -8,7 +8,8 @@ defmodule AshBulkDurable.Stress.Applied do
   shared input share nothing else to tell them apart by) and the pass of the
   bulk action it ran under, read under that bulk action's lock.
 
-  Only `test/stress/overlap_stress_test.exs` uses it, and creates its table
+  `test/stress/overlap_stress_test.exs` and
+  `test/core/lifecycle_property_test.exs` use it, and each creates its table
   itself, so the test repo's migrations don't carry it.
   """
   use Ash.Resource,
