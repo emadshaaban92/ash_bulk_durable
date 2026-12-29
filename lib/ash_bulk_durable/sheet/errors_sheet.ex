@@ -18,7 +18,9 @@ defmodule AshBulkDurable.Sheet.ErrorsSheet do
   A cell a handler refused reached no input, so a refused row shows it from
   the sheet it came from, or from what was typed when a correction was the
   one refused, and always reads it back: whatever else a correction changes,
-  the row reopens only once that cell gets past its handler.
+  the row reopens only once that cell gets past its handler. What was typed is
+  kept in the row's metadata, under `"errors_sheet"`, beside the sheet row it
+  came from.
   """
 
   import AshBulkDurable.Core.Reference, only: [is_composite: 1]
@@ -29,6 +31,10 @@ defmodule AshBulkDurable.Sheet.ErrorsSheet do
 
   @row_id "row_id"
   @error "last_error"
+
+  # Where a row's metadata keeps the cells a correction had refused, by the
+  # errors sheet's columns. A map, so no source sheet's cell reads as it.
+  @typed "errors_sheet"
 
   @doc """
   The errors sheet of `bulk_action`, a `%AshBulkDurable.Sheet{}`.
@@ -97,7 +103,14 @@ defmodule AshBulkDurable.Sheet.ErrorsSheet do
 
   defp correction(row, mapping, prepared, bulk_action, sheet_row, context) do
     shown = cells(mapping, bulk_action, row)
-    sheet_row = Map.merge(shown, sheet_row)
+    # A column the sheet no longer has reads as it showed, blank or not.
+    blank =
+      for field <- Mapping.fields(mapping),
+          column <- field_columns(field, mapping),
+          into: %{},
+          do: {column, ""}
+
+    sheet_row = blank |> Map.merge(shown) |> Map.merge(sheet_row)
 
     %{}
     |> put_input(row, mapping, prepared, bulk_action, {sheet_row, shown}, context)
@@ -106,43 +119,46 @@ defmodule AshBulkDurable.Sheet.ErrorsSheet do
   end
 
   defp put_input(correction, row, mapping, prepared, bulk_action, {sheet_row, shown}, context) do
-    held = refused_inputs(row, bulk_action, mapping)
+    refused = refused_cells(row, bulk_action, mapping)
 
-    case Enum.filter(prepared, &read_back?(&1, held, mapping, sheet_row, shown)) do
+    case Enum.filter(prepared, &read_back?(&1, refused, mapping, sheet_row, shown)) do
       [] ->
         correction
 
       changed ->
-        {input, errors} = Mapping.input(mapping, changed, context, sheet_row, row.row_index)
-        left_out = Enum.reject(changed, &is_map_key(input, Mapping.input_key(elem(&1, 0))))
-        typed = typed_cells(left_out, bulk_action, mapping, sheet_row)
+        read =
+          for prepared <- changed do
+            {input, errors} =
+              Mapping.input(mapping, [prepared], context, sheet_row, row.row_index)
+
+            {prepared, input, errors}
+          end
+
+        input = for {_prepared, input, _errors} <- read, pair <- input, into: %{}, do: pair
 
         correction
         |> Map.put(:input, corrected_input(row, bulk_action, changed, input))
-        |> put_errors(errors, row, typed)
+        |> put_errors(row, Enum.reject(read, &match?({_, _, []}, &1)), mapping, sheet_row)
     end
   end
 
-  defp read_back?({field, _handler, _state} = prepared, held, mapping, sheet_row, shown),
-    do: field in held or field_changed?(prepared, mapping, sheet_row, shown)
-
-  defp put_errors(correction, [], _row, _typed), do: correction
-
-  # What it refused this time is the cell the next sheet must show, on a row
-  # refused only now as on one refused from the start.
-  defp put_errors(correction, errors, row, typed) do
-    correction
-    |> Map.put(:error, Enum.reverse(errors))
-    |> Map.put(:metadata, Map.merge(row.metadata, typed))
+  defp read_back?({field, _handler, _state}, refused, mapping, sheet_row, shown) do
+    field
+    |> field_columns(mapping)
+    |> Enum.any?(&(is_map_key(refused, &1) or changed?(&1, sheet_row, shown)))
   end
 
-  defp typed_cells(left_out, bulk_action, mapping, sheet_row) do
-    source = source_columns(bulk_action, mapping)
+  defp put_errors(correction, _row, [], _mapping, _sheet_row), do: correction
 
-    for {%{field: %{name: name}}, _handler, _state} <- left_out,
-        {sheet_column, column} <- cell_columns(mapping, source, name),
-        into: %{},
-        do: {column, Map.get(sheet_row, sheet_column, "")}
+  # What was refused this time is all the next sheet must show: every cell
+  # refused before was read again.
+  defp put_errors(correction, row, refused, mapping, sheet_row) do
+    columns =
+      Enum.flat_map(refused, fn {{field, _, _}, _, _} -> field_columns(field, mapping) end)
+
+    correction
+    |> Map.put(:error, Enum.flat_map(refused, &elem(&1, 2)))
+    |> Map.put(:metadata, Map.put(row.metadata, @typed, Map.take(sheet_row, columns)))
   end
 
   # A `:skip` sends nothing, so what the row had under a changed field goes.
@@ -156,13 +172,6 @@ defmodule AshBulkDurable.Sheet.ErrorsSheet do
   end
 
   defp key_forms(key), do: [key, to_string(key)]
-
-  defp field_changed?({field, _handler, _state}, mapping, sheet_row, shown) do
-    mapping.columns
-    |> Map.fetch!(field.field.name)
-    |> column_names()
-    |> Enum.any?(&changed?(&1, sheet_row, shown))
-  end
 
   defp changed?(column, sheet_row, shown) do
     case Map.fetch(sheet_row, column) do
@@ -222,15 +231,19 @@ defmodule AshBulkDurable.Sheet.ErrorsSheet do
     inputs =
       mapping
       |> Mapping.fields()
-      |> Enum.flat_map(&column_names(Map.fetch!(mapping.columns, &1.field.name)))
+      |> Enum.flat_map(&field_columns(&1, mapping))
 
     lookups = Enum.flat_map(sheet_rows, fn {_row, cells} -> Map.keys(cells) end)
 
     (inputs ++ lookups) |> Enum.uniq() |> Enum.sort()
   end
 
-  defp column_names(%{} = columns), do: Map.values(columns)
-  defp column_names(column), do: [column]
+  defp field_columns(%{field: %{name: name}}, mapping) do
+    case Map.fetch!(mapping.columns, name) do
+      %{} = columns -> Map.values(columns)
+      column -> [column]
+    end
+  end
 
   defp cells(mapping, bulk_action, row) do
     input = row |> Runner.input(bulk_action.input) |> Map.new(fn {k, v} -> {to_string(k), v} end)
@@ -243,44 +256,40 @@ defmodule AshBulkDurable.Sheet.ErrorsSheet do
         :error -> cells
       end
     end)
-    |> Map.merge(refused_cells(row, bulk_action, mapping))
+    |> Map.merge(row |> refused_cells(bulk_action, mapping) |> Map.reject(&match?({_, ""}, &1)))
   end
 
-  # The fields a refused row has no input for and holds a cell for: from the
-  # source sheet, or from a correction, in a column no source sheet need have.
-  defp refused_inputs(%{refused: true} = row, bulk_action, mapping) do
-    source = source_columns(bulk_action, mapping)
+  # The cells of a refused row's fields that gave no input, blank ones too, by
+  # column: what a correction had refused, or, on a row none has corrected,
+  # what its source sheet has under the columns it mapped.
+  defp refused_cells(%{refused: true, metadata: metadata} = row, bulk_action, mapping) do
     input = row |> Runner.input(bulk_action.input) |> Map.keys() |> Enum.map(&to_string/1)
 
-    mapping
-    |> Mapping.fields()
-    |> Enum.reject(&(to_string(Mapping.input_key(&1)) in input))
-    |> Enum.filter(fn %{field: %{name: name}} ->
-      mapping
-      |> cell_columns(source, name)
-      |> Enum.any?(fn {_sheet_column, column} -> is_map_key(row.metadata, column) end)
-    end)
+    left_out =
+      mapping |> Mapping.fields() |> Enum.reject(&(to_string(Mapping.input_key(&1)) in input))
+
+    case metadata do
+      %{@typed => %{} = typed} ->
+        Map.take(typed, Enum.flat_map(left_out, &field_columns(&1, mapping)))
+
+      _source_row ->
+        source_cells(left_out, metadata, bulk_action, mapping)
+    end
   end
 
-  defp refused_inputs(_row, _bulk_action, _mapping), do: []
+  defp refused_cells(_row, _bulk_action, _mapping), do: %{}
+
+  defp source_cells(fields, source_row, bulk_action, mapping) do
+    source = Mapping.from_bulk_action(bulk_action).columns
+
+    for %{field: %{name: name}} <- fields,
+        {sheet_column, column} <- column_pairs(mapping.columns[name], source[name]),
+        is_map_key(source_row, column),
+        into: %{},
+        do: {sheet_column, source_row[column]}
+  end
 
   # `{errors sheet column, column of the sheet the row came from}`.
-  defp refused_columns(row, bulk_action, mapping) do
-    source = source_columns(bulk_action, mapping)
-
-    Enum.flat_map(refused_inputs(row, bulk_action, mapping), fn %{field: %{name: name}} ->
-      cell_columns(mapping, source, name)
-    end)
-  end
-
-  # Where a row's metadata keeps each field's cell: under the source sheet's
-  # column, or the errors sheet's own where no source sheet mapped it.
-  defp source_columns(bulk_action, mapping),
-    do: Map.merge(mapping.columns, Mapping.from_bulk_action(bulk_action).columns)
-
-  defp cell_columns(mapping, source, name),
-    do: column_pairs(Map.fetch!(mapping.columns, name), Map.fetch!(source, name))
-
   defp column_pairs(%{} = sheet_columns, %{} = columns) do
     for {key, column} <- columns, is_map_key(sheet_columns, key) do
       {Map.fetch!(sheet_columns, key), column}
@@ -291,14 +300,6 @@ defmodule AshBulkDurable.Sheet.ErrorsSheet do
     do: [{sheet_column, column}]
 
   defp column_pairs(_sheet_column, _column), do: []
-
-  defp refused_cells(row, bulk_action, mapping) do
-    for {sheet_column, column} <- refused_columns(row, bulk_action, mapping),
-        cell = Map.get(row.metadata, column, ""),
-        cell != "",
-        into: %{},
-        do: {sheet_column, cell}
-  end
 
   defp input_cells(mapping, field, value) do
     columns = Map.fetch!(mapping.columns, field.field.name)

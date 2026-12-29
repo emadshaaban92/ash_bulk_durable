@@ -125,9 +125,12 @@ defmodule AshBulkDurable.Core.Runner do
   def stored_input(input) when map_size(input) == 0, do: nil
   def stored_input(input), do: input
 
-  @doc "What `row` runs with: its own input, or else `shared_input`."
+  @doc """
+  What `row` runs with: its own input, or else `shared_input`. An empty input
+  is its own too: a correction cleared all it had.
+  """
   def input(%{input: %StoredTerm.Unreadable{}}, _shared_input), do: %{}
-  def input(%{input: own}, _shared_input) when map_size(own) > 0, do: own
+  def input(%{input: %{} = own}, _shared_input), do: own
   def input(_row, nil), do: %{}
   def input(_row, shared_input), do: shared_input
 

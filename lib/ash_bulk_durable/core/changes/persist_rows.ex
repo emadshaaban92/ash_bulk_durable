@@ -34,11 +34,13 @@ defmodule AshBulkDurable.Core.Changes.PersistRows do
       rows
       |> Enum.with_index()
       |> Enum.map(fn {row, index} ->
+        row = Map.put(row, :input, row |> Map.get(:input) |> Runner.stored_input())
+
         %{
           bulk_action_id: bulk_action.id,
           row_index: index,
           target: Map.get(row, :target),
-          input: row |> Map.get(:input) |> Runner.stored_input(),
+          input: row.input,
           metadata: Map.get(row, :metadata) || %{},
           error: Map.get(row, :error),
           refused: not is_nil(Map.get(row, :error)),
